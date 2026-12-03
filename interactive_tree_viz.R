@@ -164,6 +164,8 @@ tree_viz_config <- function(
     species_panel_title = "Species",
     trait_panel_title = "",
     trait_view_traits = NULL,
+    trait_merge_traits = NULL,
+    trait_merge_method = "none",
     responsive = TRUE,
     width = NULL,
     height = NULL,
@@ -206,6 +208,8 @@ tree_viz_config <- function(
     species_panel_title = species_panel_title,
     trait_panel_title = trait_panel_title,
     trait_view_traits = trait_view_traits,
+    trait_merge_traits = trait_merge_traits,
+    trait_merge_method = trait_merge_method,
     responsive = responsive, width = width, height = height,
     aspect_ratio = aspect_ratio,
     heatmap_view_width = heatmap_view_width,
@@ -330,6 +334,20 @@ normalize_tree_viz_config <- function(cfg, traits, tree) {
     }
     cfg$trait_view_traits <- unique(tv)
   }
+
+  mt <- cfg$trait_merge_traits
+  if (!is.null(mt)) {
+    if (is.numeric(mt)) {
+      mt_idx <- suppressWarnings(as.integer(mt))
+      mt_idx <- mt_idx[is.finite(mt_idx) & mt_idx >= 1 & mt_idx <= length(trait_names)]
+      mt <- trait_names[mt_idx]
+    } else {
+      mt <- intersect(as.character(mt), trait_names)
+    }
+    cfg$trait_merge_traits <- unique(mt)
+  }
+  cfg$trait_merge_method <- match.arg(
+    chr1(cfg$trait_merge_method, "none"), c("none", "pca", "standardize"))
 
   hl <- cfg$highlight
   if (is.character(hl)) hl <- list(tips = hl)
@@ -645,6 +663,8 @@ var DEFAULT_CFG = mergeCfg({
   species_panel_title: "Species",
   trait_panel_title: "",
   trait_view_traits: null,
+  trait_merge_traits: null,
+  trait_merge_method: "none",
   responsive: true,
   width: null,
   height: null,
@@ -674,6 +694,8 @@ var state = {
   rev: {},
   viewMode: "heat",
   traitViewCols: [0],
+  mergeTraitCols: [],
+  mergeMethod: "none",
   visibleTips: {},
   visibleCols: [],
   filter: { traitIdx: null, min: null, max: null, tips: null },
@@ -737,6 +759,22 @@ function initStateFromConfig() {
     }
     state.traitViewCols.sort(function (a, b) { return a - b; });
   }
+  var mergeTraitCols = asArray(cfg.trait_merge_traits);
+  state.mergeTraitCols = [];
+  if (mergeTraitCols) {
+    for (var mt = 0; mt < mergeTraitCols.length; mt++) {
+      var mergeIdx = (typeof mergeTraitCols[mt] === "number") ? mergeTraitCols[mt] : tNames.indexOf(mergeTraitCols[mt]);
+      if (mergeIdx >= 0 && mergeIdx < tNames.length && state.mergeTraitCols.indexOf(mergeIdx) < 0) {
+        state.mergeTraitCols.push(mergeIdx);
+      }
+    }
+    state.mergeTraitCols.sort(function (a, b) { return a - b; });
+    state.traitViewCols = state.traitViewCols.concat(state.mergeTraitCols.filter(function (idx) {
+      return state.traitViewCols.indexOf(idx) < 0;
+    })).sort(function (a, b) { return a - b; });
+  }
+  state.mergeMethod = (["none", "pca", "standardize"].indexOf(cfg.trait_merge_method) >= 0)
+    ? cfg.trait_merge_method : "none";
   state.filter = { traitIdx: null, min: null, max: null, tips: null };
   state.clades = [];
   state.highlight = { traitIdx: null, min: null, max: null, tips: null, color: "#e41a1c" };
@@ -1122,6 +1160,115 @@ function traitRange(traitIdx) {
   return [lo - pad, hi + pad];
 }
 
+function mergedTraitColumns() {
+  if (state.mergeMethod === "none") return [];
+  return state.mergeTraitCols.filter(function (idx) {
+    return state.traitViewCols.indexOf(idx) >= 0;
+  });
+}
+
+function traitPanels() {
+  var merged = mergedTraitColumns();
+  var panels = [];
+  if (merged.length > 1) panels.push({ kind: "merged", cols: merged });
+  for (var i = 0; i < state.traitViewCols.length; i++) {
+    var idx = state.traitViewCols[i];
+    if (merged.indexOf(idx) < 0) panels.push({ kind: "trait", cols: [idx] });
+  }
+  return panels;
+}
+
+function traitPanelCount() {
+  return traitPanels().length;
+}
+
+function standardizeTraitValues(traitIdx) {
+  var vals = [], sum = 0, count = 0;
+  for (var t = 1; t <= n; t++) {
+    var v = traitsHeat[t - 1][traitIdx];
+    vals[t - 1] = v;
+    if (state.visibleTips[t] && v !== null && v !== undefined && isFinite(v)) { sum += v; count++; }
+  }
+  var mean = count ? sum / count : 0, ss = 0;
+  for (var t2 = 1; t2 <= n; t2++) {
+    var x = vals[t2 - 1];
+    if (state.visibleTips[t2] && x !== null && x !== undefined && isFinite(x)) ss += (x - mean) * (x - mean);
+  }
+  var sd = count > 1 ? Math.sqrt(ss / (count - 1)) : 0;
+  if (!(sd > 0) || !isFinite(sd)) sd = 1;
+  return vals.map(function (x) {
+    return x !== null && x !== undefined && isFinite(x) ? (x - mean) / sd : null;
+  });
+}
+
+function pcaTraitValues(cols) {
+  var z = cols.map(standardizeTraitValues), p = cols.length;
+  var covariance = [];
+  for (var a = 0; a < p; a++) {
+    covariance[a] = [];
+    for (var b = 0; b < p; b++) {
+      var sum = 0, count = 0;
+      for (var t = 1; t <= n; t++) if (state.visibleTips[t]) {
+        var za = z[a][t - 1], zb = z[b][t - 1];
+        sum += (za === null ? 0 : za) * (zb === null ? 0 : zb);
+        count++;
+      }
+      covariance[a][b] = sum / Math.max(1, count - 1);
+    }
+  }
+  var vector = cols.map(function (_, i) { return 1 + i / Math.max(1, p); });
+  function normalize(v) {
+    var norm = Math.sqrt(v.reduce(function (s, x) { return s + x * x; }, 0));
+    return norm > 0 && isFinite(norm) ? v.map(function (x) { return x / norm; }) : null;
+  }
+  vector = normalize(vector) || cols.map(function (_, i) { return i === 0 ? 1 : 0; });
+  for (var iter = 0; iter < 250; iter++) {
+    var next = vector.map(function (_, a) {
+      var total = 0;
+      for (var b = 0; b < p; b++) total += covariance[a][b] * vector[b];
+      return total;
+    });
+    next = normalize(next);
+    if (!next) break;
+    var delta = 0;
+    for (var k = 0; k < p; k++) delta += Math.abs(next[k] - vector[k]);
+    vector = next;
+    if (delta < 1e-10) break;
+  }
+  var pivot = 0;
+  for (var j = 1; j < p; j++) if (Math.abs(vector[j]) > Math.abs(vector[pivot])) pivot = j;
+  if (vector[pivot] < 0) vector = vector.map(function (x) { return -x; });
+  var scores = [];
+  for (var row = 0; row < n; row++) {
+    var score = 0;
+    for (var c = 0; c < p; c++) score += (z[c][row] === null ? 0 : z[c][row]) * vector[c];
+    scores.push(score);
+  }
+  return scores;
+}
+
+function valueRange(values) {
+  var lo = Infinity, hi = -Infinity;
+  for (var i = 0; i < values.length; i++) {
+    if (values[i] !== null && values[i] !== undefined && isFinite(values[i])) {
+      lo = Math.min(lo, values[i]); hi = Math.max(hi, values[i]);
+    }
+  }
+  if (!isFinite(lo) || !isFinite(hi)) return [0, 1];
+  var pad = (hi - lo) * 0.12;
+  if (!(pad > 0)) pad = 0.1;
+  return [lo - pad, hi + pad];
+}
+
+function mergedPanelValues(panel) {
+  if (state.mergeMethod === "pca") {
+    return pcaTraitValues(panel.cols).filter(function (_, i) { return state.visibleTips[i + 1]; });
+  }
+  return panel.cols.reduce(function (all, idx) {
+    return all.concat(standardizeTraitValues(idx).filter(function (_, i) { return state.visibleTips[i + 1]; }));
+  }, []);
+}
+
 function labelStride() {
   var m = state.lastLayout ? state.lastLayout.m : n;
   return Math.max(1, Math.ceil(m / 45));
@@ -1166,6 +1313,41 @@ function valueTrace(L, traitIdx, axisId, color) {
     showlegend: false, meta: "value" };
 }
 
+function mergedValueTraces(L, panel, axisId) {
+  var colors = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e",
+    "#17becf", "#8c564b", "#e377c2", "#bcbd22", "#7f7f7f"];
+  if (state.mergeMethod === "pca") {
+    var scores = pcaTraitValues(panel.cols), x = [], y = [], text = [], custom = [];
+    L.order.forEach(function (tip) {
+      x.push(scores[tip - 1]); y.push(L.slot[tip]);
+      text.push("<i>" + tips[tip - 1] + "</i>"); custom.push(scores[tip - 1]);
+    });
+    return [{ type: "scatter", mode: "markers", x: x, y: y, text: text,
+      customdata: custom, xaxis: axisId, yaxis: "y2",
+      name: "PC1 · " + panel.cols.map(function (idx) { return tNames[idx]; }).join(", "),
+      showlegend: true,
+      hovertemplate: "<b>%{text}</b><br>PC1 score: %{customdata:.3f}<extra></extra>",
+      marker: { size: 8, color: colors[0], line: { width: 1, color: themeColors().nodeEdge } },
+      meta: "merged-value" }];
+  }
+  return panel.cols.map(function (traitIdx, colorIdx) {
+    var values = standardizeTraitValues(traitIdx), x = [], y = [], text = [], custom = [];
+    L.order.forEach(function (tip) {
+      var value = values[tip - 1];
+      x.push(value); y.push(L.slot[tip]);
+      text.push("<i>" + tips[tip - 1] + "</i>"); custom.push(value);
+    });
+    return { type: "scatter", mode: "markers", x: x, y: y, text: text,
+      customdata: custom, xaxis: axisId, yaxis: "y2",
+      name: esc(tNames[traitIdx]), legendgroup: "merged-traits", showlegend: true,
+      hovertemplate: "<b>%{text}</b><br>" + esc(tNames[traitIdx]) +
+        " (z-score): %{customdata:.3f}<extra></extra>",
+      marker: { size: 8, color: colors[colorIdx % colors.length],
+        line: { width: 1, color: themeColors().nodeEdge } },
+      meta: "merged-value" };
+  });
+}
+
 function viewDimsCfg() {
   var traitView = (state.viewMode === "trait");
   var vw = numOrNull(traitView ? cfg.trait_view_width : cfg.heatmap_view_width);
@@ -1186,12 +1368,12 @@ function containerDims() {
     var hostWidth = (wrap && wrap.clientWidth) || el.clientWidth || 900;
     var minAutoWidth = 640;
     if (state.viewMode === "trait") {
-      var extraTraitWidth = Math.max(0, state.traitViewCols.length - 1) *
+      var extraTraitWidth = Math.max(0, traitPanelCount() - 1) *
         (cfg.auto_fit_subviews ? 130 : 270);
       minAutoWidth = 750 + extraTraitWidth;
     }
     w = cfg.auto_fit_subviews ? Math.max(hostWidth, minAutoWidth) : hostWidth;
-    if (state.viewMode === "trait" && state.traitViewCols.length > 1) {
+    if (state.viewMode === "trait" && traitPanelCount() > 1) {
       w = Math.max(w, minAutoWidth);
     }
   }
@@ -1238,7 +1420,7 @@ function panelDomains(dims, L) {
       var treeW = Math.round(available * (radial ? 0.32 : 0.32));
       var tipsW = naturalTipsPanelWidth(L);
       var gap = 12;
-      var valuesW = Math.max(Math.round(available * 0.40), state.traitViewCols.length * 110);
+      var valuesW = Math.max(Math.round(available * 0.40), traitPanelCount() * 110);
       var deficit = treeW + tipsW + valuesW + 2 * gap - available;
       if (deficit > 0) {
         var treeShrink = Math.min(deficit, Math.max(0, treeW - 150));
@@ -1252,7 +1434,7 @@ function panelDomains(dims, L) {
       widths = [treeW, tipsW, valuesW];
       gaps = [gap, gap];
     } else {
-      var defaultValuesWidth = Math.max(Math.round(plotW * 0.29), state.traitViewCols.length * 105);
+      var defaultValuesWidth = Math.max(Math.round(plotW * 0.29), traitPanelCount() * 105);
       widths = [
         numOrNull(cfg.trait_tree_width) || Math.round(plotW * (radial ? 0.34 : 0.33)),
         numOrNull(cfg.tips_panel_width) || Math.round(plotW * (radial ? 0.23 : 0.24)),
@@ -1371,29 +1553,45 @@ function buildLayout(L) {
       x: (dom.tree[0] + dom.tree[1]) / 2, y: 1.01, showarrow: false, font: { size: 13, color: t.font } });
     lay.annotations.push({ text: (cfg.species_panel_title || "Species") + (labelStride() > 1 ? " (1 in " + labelStride() + ")" : ""),
       xref: "paper", yref: "paper", x: (dom.names[0] + dom.names[1]) / 2, y: 1.01, showarrow: false, font: { size: 13, color: t.font } });
-    var traitCols = state.traitViewCols;
-    if (!traitCols.length) {
+    var panels = traitPanels();
+    if (!panels.length) {
       lay.annotations.push({ text: "No trait values selected. Use the Trait values dropdown above.", xref: "paper", yref: "paper",
         x: (dom.values[0] + dom.values[1]) / 2, y: 0.5, showarrow: false, font: { size: 12, color: t.muted } });
     } else {
       var totalValuesWidth = dom.values[1] - dom.values[0];
-      var axisSlot = totalValuesWidth / traitCols.length;
+      var axisSlot = totalValuesWidth / panels.length;
       var axisGap = Math.min(0.012, axisSlot * 0.08);
-      for (var vi = 0; vi < traitCols.length; vi++) {
-        var traitCol = traitCols[vi];
+      for (var vi = 0; vi < panels.length; vi++) {
+        var panel = panels[vi];
         var axisNum = 3 + vi;
         var axisName = "x" + axisNum;
         var axisStart = dom.values[0] + vi * axisSlot + axisGap;
         var axisEnd = dom.values[0] + (vi + 1) * axisSlot - axisGap;
+        var panelValues = panel.kind === "merged"
+          ? mergedPanelValues(panel)
+          : traitsHeat.map(function (row) { return row[panel.cols[0]]; });
         lay["xaxis" + axisNum] = {
           domain: [axisStart, Math.max(axisStart + 0.005, axisEnd)], anchor: "y2",
-          range: traitRange(traitCol), type: "linear", showgrid: true, gridcolor: t.grid,
+          range: panel.kind === "merged" ? valueRange(panelValues) : traitRange(panel.cols[0]),
+          type: "linear", showgrid: true, gridcolor: t.grid,
           zeroline: false, automargin: true, tickfont: { size: 10, color: t.font },
-          title: { text: esc(tNames[traitCol]) + " value", font: { size: 10, color: t.font } }
+          title: { text: panel.kind === "merged"
+            ? (state.mergeMethod === "pca" ? "PC1 score" : "Standardized value")
+            : esc(tNames[panel.cols[0]]) + " value",
+            font: { size: 10, color: t.font } }
         };
       }
+      var hasMergedPanel = panels.some(function (panel) { return panel.kind === "merged"; });
+      lay.showlegend = hasMergedPanel;
+      if (hasMergedPanel) {
+        lay.margin.b = 110;
+        lay.legend = { orientation: "h", x: 0.5, xanchor: "center", y: -0.15,
+          font: { size: 10, color: t.font }, bgcolor: t.paper };
+      }
       var valueHeading = cfg.trait_panel_title ||
-        (traitCols.length > 1 ? "Trait values · independent scales" : "");
+        (hasMergedPanel
+          ? (state.mergeMethod === "pca" ? "Merged traits · PCA" : "Merged traits · standardized")
+          : (panels.length > 1 ? "Trait values · independent scales" : ""));
       if (valueHeading) {
         lay.annotations.push({ text: valueHeading, xref: "paper", yref: "paper",
           x: (dom.values[0] + dom.values[1]) / 2, y: 1.01, showarrow: false, font: { size: 13, color: t.font } });
@@ -1560,11 +1758,20 @@ function redraw() {
   if (state.viewMode === "trait") {
     traces.push(namesTrace(L));
     var traitColors = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b", "#e377c2"];
-    for (var vi = 0; vi < state.traitViewCols.length; vi++) {
-      var traitIdx = state.traitViewCols[vi];
+    var panels = traitPanels();
+    for (var vi = 0; vi < panels.length; vi++) {
+      var panel = panels[vi];
       var axisId = "x" + (3 + vi);
-      traces.push(guideTrace(L, traitRange(traitIdx), axisId));
-      traces.push(valueTrace(L, traitIdx, axisId, traitColors[vi % traitColors.length]));
+      if (panel.kind === "merged") {
+        var mergedValues = mergedPanelValues(panel);
+        traces.push(guideTrace(L, valueRange(mergedValues), axisId));
+        var mergedTraces = mergedValueTraces(L, panel, axisId);
+        for (var mi = 0; mi < mergedTraces.length; mi++) traces.push(mergedTraces[mi]);
+      } else {
+        var traitIdx = panel.cols[0];
+        traces.push(guideTrace(L, traitRange(traitIdx), axisId));
+        traces.push(valueTrace(L, traitIdx, axisId, traitColors[vi % traitColors.length]));
+      }
     }
   } else {
     var hm = heatTrace(L); if (hm) traces.push(hm);
@@ -1589,6 +1796,8 @@ function syncViewButton() {
   if (b) b.textContent = (state.viewMode === "trait") ? "Back to heatmap view" : "Species + trait panel";
   var picker = q("trait_view_picker");
   if (picker) picker.style.display = (state.viewMode === "trait") ? "block" : "none";
+  var mergePicker = q("trait_merge_picker");
+  if (mergePicker) mergePicker.style.display = (state.viewMode === "trait") ? "block" : "none";
 }
 
 function markModified() {
@@ -1627,6 +1836,7 @@ function syncUI() {
   setVal("tree_panel_title", cfg.tree_panel_title || "");
   setVal("species_panel_title", cfg.species_panel_title || "");
   setVal("trait_panel_title", cfg.trait_panel_title || "");
+  setVal("trait_merge_method", state.mergeMethod);
   setVal("fan_angle", cfg.fan_angle);
   setVal("show_heatmap", cfg.show_heatmap !== false);
   setVal("responsive", cfg.responsive !== false);
@@ -1679,6 +1889,7 @@ function syncUI() {
 
   syncTraitPicker("heatmap_trait_box", state.visibleCols, "heatmap_trait_count");
   syncTraitPicker("trait_view_trait_box", state.traitViewCols, "trait_view_trait_count");
+  syncTraitPicker("trait_merge_box", state.mergeTraitCols, "trait_merge_trait_count");
 
   syncThemeClass();
   syncViewButton();
@@ -1710,8 +1921,10 @@ function syncTraitPicker(boxRole, selected, countRole) {
 function refreshTraitSelectors() {
   var heatmapBox = q("heatmap_trait_options");
   var valueBox = q("trait_view_trait_options");
+  var mergeBox = q("trait_merge_trait_options");
   if (heatmapBox) heatmapBox.innerHTML = "";
   if (valueBox) valueBox.innerHTML = "";
+  if (mergeBox) mergeBox.innerHTML = "";
   for (var i = 0; i < tNames.length; i++) {
     (function (idx) {
       function makeOption(box, role, selected, onChange) {
@@ -1738,6 +1951,15 @@ function refreshTraitSelectors() {
         state.traitViewCols = Array.prototype.map.call(qa("trait_view_trait_box"), function (box) {
           return box.checked ? +box.value : -1;
         }).filter(function (value) { return value >= 0; });
+        markModified(); syncUI(); redraw();
+      });
+      makeOption(mergeBox, "trait_merge_box", state.mergeTraitCols, function () {
+        state.mergeTraitCols = Array.prototype.map.call(qa("trait_merge_box"), function (box) {
+          return box.checked ? +box.value : -1;
+        }).filter(function (value) { return value >= 0; });
+        state.traitViewCols = state.traitViewCols.concat(state.mergeTraitCols.filter(function (idx) {
+          return state.traitViewCols.indexOf(idx) < 0;
+        })).sort(function (a, b) { return a - b; });
         markModified(); syncUI(); redraw();
       });
     })(i);
@@ -1814,6 +2036,8 @@ function snapshotConfig() {
   c.clade = state.clades.length ? state.clades.slice() : null;
   c.heatmap_columns = state.visibleCols.map(function (i) { return tNames[i]; });
   c.trait_view_traits = state.traitViewCols.map(function (i) { return tNames[i]; });
+  c.trait_merge_traits = state.mergeTraitCols.map(function (i) { return tNames[i]; });
+  c.trait_merge_method = state.mergeMethod;
   c.highlight = null;
   if (state.highlight.traitIdx !== null || (state.highlight.tips && state.highlight.tips.length)) {
     c.highlight = { color: state.highlight.color };
@@ -1964,6 +2188,14 @@ function setTraitSelection(view, selectAll) {
   markModified(); syncUI(); redraw();
 }
 
+function setMergeTraitSelection(selectAll) {
+  state.mergeTraitCols = selectAll ? tNames.map(function (_, i) { return i; }) : [];
+  state.traitViewCols = state.traitViewCols.concat(state.mergeTraitCols.filter(function (idx) {
+    return state.traitViewCols.indexOf(idx) < 0;
+  })).sort(function (a, b) { return a - b; });
+  markModified(); syncUI(); redraw();
+}
+
 function bindEvents() {
   function on(role, evt, fn) {
     var e = q(role);
@@ -1979,6 +2211,12 @@ function bindEvents() {
   on("heatmap_traits_clear", "click", function () { setTraitSelection("heatmap", false); });
   on("trait_view_traits_all", "click", function () { setTraitSelection("trait", true); });
   on("trait_view_traits_clear", "click", function () { setTraitSelection("trait", false); });
+  on("trait_merge_traits_all", "click", function () { setMergeTraitSelection(true); });
+  on("trait_merge_traits_clear", "click", function () { setMergeTraitSelection(false); });
+  on("trait_merge_method", "change", function () {
+    state.mergeMethod = this.value;
+    markModified(); syncUI(); redraw();
+  });
   on("theme", "click", function () {
     cfg.theme = (cfg.theme === "dark") ? "light" : "dark";
     markModified(); syncThemeClass(); redraw();
@@ -2135,7 +2373,8 @@ styleEl.textContent = [
   ".itv-ui .itv-trait-dropdown{position:relative;}",
   ".itv-ui .itv-trait-dropdown>summary{display:inline-block;list-style:none;border:1px solid var(--itv-border);border-radius:4px;padding:2px 7px;background:var(--itv-input);font-weight:400;white-space:nowrap;}",
   ".itv-ui .itv-trait-dropdown>summary::-webkit-details-marker{display:none;}",
-  ".itv-ui .itv-trait-menu{position:absolute;z-index:20;top:100%;left:0;min-width:190px;max-height:260px;overflow:auto;padding:7px;background:var(--itv-bg);border:1px solid var(--itv-border);border-radius:4px;box-shadow:0 4px 12px rgba(0,0,0,.18);}",
+  ".itv-ui .itv-trait-menu{position:absolute;z-index:20;top:100%;left:0;min-width:190px;max-height:320px;overflow:auto;padding:7px;background:var(--itv-bg);border:1px solid var(--itv-border);border-radius:4px;box-shadow:0 4px 12px rgba(0,0,0,.18);}",
+  ".itv-ui .itv-merge-method{display:flex;flex-direction:column;gap:3px;margin-bottom:7px;padding-bottom:6px;border-bottom:1px solid var(--itv-border);font-weight:600;}",
   ".itv-ui .itv-trait-options{display:flex;flex-direction:column;gap:3px;}",
   ".itv-ui .itv-trait-options .itv-check{display:flex;align-items:center;gap:6px;padding:2px 3px;}",
   ".itv-ui .itv-trait-actions{display:flex;gap:4px;margin-top:6px;padding-top:5px;border-top:1px solid var(--itv-border);}",
@@ -2156,6 +2395,7 @@ if (oloOrder) h.push('<button type="button" data-role="olo">Apply OLO-optimal or
 h.push('<button type="button" data-role="view">Species + trait panel</button>');
 h.push('<details class="itv-trait-dropdown"><summary>Heatmap traits <span data-role="heatmap_trait_count"></span></summary><div class="itv-trait-menu"><div class="itv-trait-options" data-role="heatmap_trait_options"></div><div class="itv-trait-actions"><button type="button" data-role="heatmap_traits_all">All</button><button type="button" data-role="heatmap_traits_clear">Clear</button></div></div></details>');
 h.push('<details class="itv-trait-dropdown" data-role="trait_view_picker" style="display:none"><summary>Trait values <span data-role="trait_view_trait_count"></span></summary><div class="itv-trait-menu"><div class="itv-trait-options" data-role="trait_view_trait_options"></div><div class="itv-trait-actions"><button type="button" data-role="trait_view_traits_all">All</button><button type="button" data-role="trait_view_traits_clear">Clear</button></div></div></details>');
+h.push('<details class="itv-trait-dropdown" data-role="trait_merge_picker" style="display:none"><summary>Merge traits <span data-role="trait_merge_trait_count"></span></summary><div class="itv-trait-menu"><label class="itv-merge-method">Method<select data-role="trait_merge_method"><option value="none">Separate figures</option><option value="pca">PCA (PC1)</option><option value="standardize">Standardization</option></select></label><div class="itv-trait-options" data-role="trait_merge_trait_options"></div><div class="itv-trait-actions"><button type="button" data-role="trait_merge_traits_all">All</button><button type="button" data-role="trait_merge_traits_clear">Clear</button></div></div></details>');
 h.push('<button type="button" data-role="theme">Dark mode</button>');
 h.push('<span class="itv-status" data-role="status"></span>');
 h.push('</div>');
@@ -2222,7 +2462,7 @@ h.push('<label>Min<input type="number" step="any" data-role="filter_min"></label
 h.push('<label>Max<input type="number" step="any" data-role="filter_max"></label>');
 h.push('<label>Tip names (comma separated)<input type="text" data-role="filter_tips" placeholder="blank = all tips"></label>');
 h.push('<label class="itv-wide">Clade filter (Ctrl/Cmd-click for multiple; none = all)<select multiple size="5" data-role="clade"></select></label>');
-h.push('<div class="itv-wide itv-hint">Use the Heatmap traits and Trait values multi-select dropdowns in the toolbar to choose the columns and value panels. Each selected value trait gets its own scale.</div>');
+h.push('<div class="itv-wide itv-hint">Use Heatmap traits and Trait values to choose displayed columns and panels. In the Species + trait view, select at least two traits in Merge traits and choose PCA or standardization to combine them on one shared scale; other displayed traits remain separate.</div>');
 h.push('<label>Highlight trait<select data-role="highlight_trait"><option value="-1">(none)</option>' + traitOpts + '</select></label>');
 h.push('<label>Highlight min<input type="number" step="any" data-role="highlight_min"></label>');
 h.push('<label>Highlight max<input type="number" step="any" data-role="highlight_max"></label>');
@@ -2397,18 +2637,4 @@ export_tree_viz_image <- function(html_file, output_file,
     writeLines(svg, output_file, useBytes = TRUE)
   }
   invisible(output_file)
-}
-
-# -----------------------------------------------------------------------------
-# quick smoke test if run directly
-# -----------------------------------------------------------------------------
-if (sys.nframe() == 0L && interactive()) {
-  library(ape)
-  set.seed(42)
-  n <- 20
-  tr <- rtree(n, tip.label = paste0("Tip", 1:n))
-  Td <- matrix(runif(n * 6), nrow = n,
-               dimnames = list(tr$tip.label, paste0("Trait", 1:6)))
-  out <- interactive_tree_viz(tr, Td, reorder_olo = TRUE,
-                              output_file = "test_interactive.html")
 }

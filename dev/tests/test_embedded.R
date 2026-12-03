@@ -23,7 +23,10 @@ res <- interactive_tree_viz(
     layout = "circular", title = "Embedded raw-string smoke test",
     theme = "dark", height = 700, aspect_ratio = 1.6,
     highlight = list(trait = "Trait1", max = 0.5),
-    heatmap_columns = colnames(traits)[1:4]
+    heatmap_columns = colnames(traits)[1:4],
+    trait_view_traits = colnames(traits)[1:4],
+    trait_merge_traits = colnames(traits)[2:3],
+    trait_merge_method = "standardize"
   ),
   save_newick = "dev/tmp/embedded_test.tre",
   save_heatmap_csv = "dev/tmp/embedded_test.csv",
@@ -33,13 +36,17 @@ stopifnot(file.exists(res$file), file.exists("dev/tmp/embedded_test.tre"),
           file.exists("dev/tmp/embedded_test.csv"),
           file.exists("dev/tmp/embedded_test.json"))
 stopifnot(identical(res$config$layout, "circular"),
-          identical(res$config$theme, "dark"))
+          identical(res$config$theme, "dark"),
+          identical(res$config$trait_merge_method, "standardize"),
+          identical(res$config$trait_merge_traits, colnames(traits)[2:3]))
 stopifnot(isTRUE(all.equal(sort(res$order), sort(tree$tip.label))))
 
 html <- paste(readLines(res$file, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
 stopifnot(!grepl("__PAYLOAD__", html, fixed = TRUE))
 stopifnot(grepl("var TD =", html, fixed = TRUE),
-          grepl("circular", html, fixed = TRUE))
+          grepl("circular", html, fixed = TRUE),
+          grepl("Merge traits", html, fixed = TRUE),
+          grepl("PCA (PC1)", html, fixed = TRUE))
 
 exports <- export_tree_viz_data(res, dir = "dev/tmp/embedded_exports", prefix = "smoke")
 stopifnot(all(file.exists(exports)))
